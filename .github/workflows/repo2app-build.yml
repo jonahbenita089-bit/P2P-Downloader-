@@ -1,0 +1,130 @@
+name: RepoForge APK & IPA Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_apk:
+        description: 'Build Android APK'
+        type: boolean
+        default: true
+      build_ipa:
+        description: 'Build iOS IPA'
+        type: boolean
+        default: true
+      build_mode:
+        description: 'Build variant (release or debug)'
+        type: choice
+        default: 'release'
+        options:
+          - release
+          - debug
+  push:
+    branches: [ 'main' ]
+
+permissions:
+  contents: write
+
+jobs:
+  build_apk:
+    name: Build Android APK
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_apk }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          elif [ -f "android/gradlew" ]; then
+            cd android && chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          MODE="${{ inputs.build_mode || 'release' }}"
+          if [ "$MODE" = "debug" ]; then
+            $GRADLE_CMD assembleDebug --no-daemon
+          else
+            $GRADLE_CMD assembleRelease --no-daemon || $GRADLE_CMD assembleDebug --no-daemon
+          fi
+
+      - name: Collect APK artifacts
+        run: |
+          mkdir -p dist/apk
+          find . -path '*/build/outputs/apk/*.apk' -exec cp {} dist/apk/ \;
+          ls -lh dist/apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/apk/*.apk
+          if-no-files-found: error
+
+  build_ipa:
+    name: Build iOS IPA
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_ipa }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Apple Signing Certificate & Provisioning Profile
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain-db
+          security create-keychain -p "temp-pass" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "temp-pass" "$KEYCHAIN_PATH"
+          echo "$P12_BASE64" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROFILE_BASE64" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/build.mobileprovision
+
+      - name: Install CocoaPods if Podfile exists
+        run: |
+          if [ -f "Podfile" ]; then pod install; fi
+          if [ -f "ios/Podfile" ]; then cd ios && pod install; fi
+
+      - name: Build and package iOS IPA
+        run: |
+          SEARCH_DIR="."
+          if [ ! -d "$SEARCH_DIR" ]; then SEARCH_DIR="."; fi
+          WORKSPACE=$(find "$SEARCH_DIR" -maxdepth 2 -name '*.xcworkspace' ! -path '*/Pods/*' | head -n 1)
+          PROJECT=$(find "$SEARCH_DIR" -maxdepth 2 -name '*.xcodeproj' | head -n 1)
+          if [ -n "$WORKSPACE" ]; then
+            CONTAINER_ARGS="-workspace $WORKSPACE"
+            SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')
+          else
+            CONTAINER_ARGS="-project $PROJECT"
+            SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')
+          fi
+          xcodebuild $CONTAINER_ARGS -scheme "$SCHEME" -configuration Release -sdk iphoneos -archivePath build/App.xcarchive archive
+          mkdir -p dist/ipa/Payload
+          APP_PATH=$(find build/App.xcarchive/Products/Applications -name '*.app' -maxdepth 1 | head -n 1)
+          cp -R "$APP_PATH" dist/ipa/Payload/
+          cd dist/ipa && zip -r -y app-signed.ipa Payload
+          rm -rf dist/ipa/Payload
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/ipa/*.ipa
+          if-no-files-found: error
