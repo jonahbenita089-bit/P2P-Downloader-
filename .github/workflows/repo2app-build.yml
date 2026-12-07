@@ -10,7 +10,7 @@ on:
       build_ipa:
         description: 'Build iOS IPA'
         type: boolean
-        default: false
+        default: true
       build_mode:
         description: 'Build variant (release or debug)'
         type: choice
@@ -71,4 +71,44 @@ jobs:
         with:
           name: android-apk
           path: dist/apk/*.apk
+          if-no-files-found: error
+
+  build_ipa:
+    name: Build iOS IPA
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_ipa }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CocoaPods if Podfile exists
+        run: |
+          if [ -f "Podfile" ]; then pod install; fi
+          if [ -f "ios/Podfile" ]; then cd ios && pod install; fi
+
+      - name: Build and package iOS IPA
+        run: |
+          SEARCH_DIR="."
+          if [ ! -d "$SEARCH_DIR" ]; then SEARCH_DIR="."; fi
+          WORKSPACE=$(find "$SEARCH_DIR" -maxdepth 2 -name '*.xcworkspace' ! -path '*/Pods/*' | head -n 1)
+          PROJECT=$(find "$SEARCH_DIR" -maxdepth 2 -name '*.xcodeproj' | head -n 1)
+          if [ -n "$WORKSPACE" ]; then
+            CONTAINER_ARGS="-workspace $WORKSPACE"
+            SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')
+          else
+            CONTAINER_ARGS="-project $PROJECT"
+            SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')
+          fi
+          xcodebuild $CONTAINER_ARGS -scheme "$SCHEME" -configuration Release -sdk iphoneos -derivedDataPath build/iosDerived CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP_PATH=$(find build/iosDerived/Build/Products/Release-iphoneos -name '*.app' -maxdepth 2 | head -n 1)
+          mkdir -p dist/ipa/Payload
+          cp -R "$APP_PATH" dist/ipa/Payload/
+          cd dist/ipa && zip -r -y app-unsigned.ipa Payload
+          rm -rf dist/ipa/Payload
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/ipa/*.ipa
           if-no-files-found: error
